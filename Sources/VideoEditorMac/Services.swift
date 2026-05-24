@@ -625,6 +625,12 @@ private struct LyricAlignmentDiagnostics {
         if matchedLineCount >= 2, averageScore >= 0.70 {
             return true
         }
+        if matchedLineCount >= 4,
+           highestScore >= 0.92,
+           averageScore >= 0.55,
+           matchedTranscriptCoverage >= 0.30 {
+            return true
+        }
         return matchedLineCount == 1 &&
             highestScore >= 0.92 &&
             matchedTranscriptCoverage >= 0.55
@@ -866,11 +872,34 @@ private enum LyricTranscriptAligner {
     }
 
     private struct LineMatch {
+        let startSegmentIndex: Int
+        let endSegmentIndex: Int
         let start: Double
         let end: Double
         let score: Double
         let windowText: String
         let normalizedWindowLength: Int
+    }
+
+    private struct LineCandidate {
+        let startSegmentIndex: Int
+        let endSegmentIndex: Int
+        let score: Double
+        let windowText: String
+        let normalizedWindowLength: Int
+        let quality: MatchQuality
+
+        func lineMatch(in segments: [NormalizedSegment], videoDuration: Double) -> LineMatch {
+            LineMatch(
+                startSegmentIndex: startSegmentIndex,
+                endSegmentIndex: endSegmentIndex,
+                start: max(0, segments[startSegmentIndex].start - 0.12),
+                end: min(videoDuration, segments[endSegmentIndex].end + 0.18),
+                score: score,
+                windowText: windowText,
+                normalizedWindowLength: normalizedWindowLength
+            )
+        }
     }
 
     static func makeCues(
@@ -929,7 +958,19 @@ private enum LyricTranscriptAligner {
 
         let speechStart = max(0, firstSegment.start - 0.35)
         let speechEnd = min(videoDuration, lastSegment.end + 0.55)
-        let matches = match(lines: lines, segments: normalizedSegments, videoDuration: videoDuration)
+        let strictMatches = match(lines: lines, segments: normalizedSegments, videoDuration: videoDuration)
+        let anchorMatches = strongAnchorMatches(
+            lines: lines,
+            segments: normalizedSegments,
+            videoDuration: videoDuration
+        )
+        let recoveredMatches = recoverMatchesAroundAnchors(
+            lines: lines,
+            segments: normalizedSegments,
+            strongMatches: anchorMatches.isEmpty ? strictMatches : anchorMatches,
+            videoDuration: videoDuration
+        )
+        let matches = bestMatchSet(strictMatches, recoveredMatches)
         guard let firstMatchedLineIndex = matches.keys.min(),
               let lastMatchedLineIndex = matches.keys.max() else {
             return LyricAlignmentResult(cues: [], diagnostics: emptyDiagnostics)
@@ -1014,6 +1055,8 @@ private enum LyricTranscriptAligner {
 
             if bestQuality.score >= 0.70 {
                 matches[lineIndex] = LineMatch(
+                    startSegmentIndex: bestStartIndex,
+                    endSegmentIndex: bestEndIndex,
                     start: max(0, segments[bestStartIndex].start - 0.12),
                     end: min(videoDuration, segments[bestEndIndex].end + 0.18),
                     score: bestQuality.score,
@@ -1027,6 +1070,152 @@ private enum LyricTranscriptAligner {
         }
 
         return matches
+    }
+
+    private static func strongAnchorMatches(
+        lines: [String],
+        segments: [NormalizedSegment],
+        videoDuration: Double
+    ) -> [Int: LineMatch] {
+        lines.enumerated().reduce(into: [Int: LineMatch]()) { matches, item in
+            let (lineIndex, line) = item
+            guard let candidate = bestCandidate(for: line, in: segments),
+                  candidate.quality.lcsSimilarity >= 0.92,
+                  candidate.quality.ngramRecall >= 0.92,
+                  candidate.score >= 0.92 else {
+                return
+            }
+            matches[lineIndex] = candidate.lineMatch(in: segments, videoDuration: videoDuration)
+        }
+    }
+
+    private static func recoverMatchesAroundAnchors(
+        lines: [String],
+        segments: [NormalizedSegment],
+        strongMatches: [Int: LineMatch],
+        videoDuration: Double
+    ) -> [Int: LineMatch] {
+        guard !strongMatches.isEmpty else { return [:] }
+
+        var bestMatches = strongMatches
+        for (anchorLineIndex, anchorMatch) in strongMatches {
+            var recovered = [anchorLineIndex: anchorMatch]
+
+            var previousStartSegmentIndex = anchorMatch.startSegmentIndex
+            var missedLineCount = 0
+            if anchorLineIndex > 0 {
+                for lineIndex in stride(from: anchorLineIndex - 1, through: 0, by: -1) {
+                    let candidate = bestCandidate(
+                        for: lines[lineIndex],
+                        in: segments,
+                        maxEndSegmentIndex: previousStartSegmentIndex - 1
+                    )
+                    if let candidate, candidate.score >= weakBlockCandidateThreshold {
+                        recovered[lineIndex] = candidate.lineMatch(in: segments, videoDuration: videoDuration)
+                        previousStartSegmentIndex = candidate.startSegmentIndex
+                        missedLineCount = 0
+                    } else {
+                        missedLineCount += 1
+                        if missedLineCount >= 3 {
+                            break
+                        }
+                    }
+                }
+            }
+
+            var previousEndSegmentIndex = anchorMatch.endSegmentIndex
+            missedLineCount = 0
+            if anchorLineIndex + 1 < lines.count {
+                for lineIndex in (anchorLineIndex + 1)..<lines.count {
+                    let candidate = bestCandidate(
+                        for: lines[lineIndex],
+                        in: segments,
+                        minStartSegmentIndex: previousEndSegmentIndex + 1
+                    )
+                    if let candidate, candidate.score >= weakBlockCandidateThreshold {
+                        recovered[lineIndex] = candidate.lineMatch(in: segments, videoDuration: videoDuration)
+                        previousEndSegmentIndex = candidate.endSegmentIndex
+                        missedLineCount = 0
+                    } else {
+                        missedLineCount += 1
+                        if missedLineCount >= 3 {
+                            break
+                        }
+                    }
+                }
+            }
+
+            bestMatches = bestMatchSet(bestMatches, recovered)
+        }
+
+        return bestMatches
+    }
+
+    private static let weakBlockCandidateThreshold = 0.50
+
+    private static func bestCandidate(
+        for line: String,
+        in segments: [NormalizedSegment],
+        minStartSegmentIndex: Int = 0,
+        maxEndSegmentIndex: Int? = nil
+    ) -> LineCandidate? {
+        let lineText = normalized(line)
+        guard !lineText.isEmpty, !segments.isEmpty else { return nil }
+
+        let lowerStartIndex = min(max(0, minStartSegmentIndex), segments.count)
+        guard lowerStartIndex < segments.count else { return nil }
+        let upperEndIndex = min(maxEndSegmentIndex ?? (segments.count - 1), segments.count - 1)
+        guard lowerStartIndex <= upperEndIndex else { return nil }
+
+        let targetLength = lineText.count
+        let maxWindowSegments = min(14, max(3, (targetLength / 2) + 4))
+        var bestCandidate: LineCandidate?
+
+        for startIndex in lowerStartIndex...upperEndIndex {
+            var windowText = ""
+            let endLimit = min(upperEndIndex + 1, startIndex + maxWindowSegments)
+            guard startIndex < endLimit else { continue }
+
+            for endIndex in startIndex..<endLimit {
+                windowText += segments[endIndex].text
+                if windowText.count > (targetLength * 2) + 8 {
+                    break
+                }
+
+                let quality = matchQuality(lineText: lineText, windowText: windowText)
+                if quality.score > (bestCandidate?.score ?? 0) {
+                    bestCandidate = LineCandidate(
+                        startSegmentIndex: startIndex,
+                        endSegmentIndex: endIndex,
+                        score: quality.score,
+                        windowText: segments[startIndex...endIndex]
+                            .map(\.rawText)
+                            .joined(separator: " "),
+                        normalizedWindowLength: segments[startIndex...endIndex]
+                            .map(\.text.count)
+                            .reduce(0, +),
+                        quality: quality
+                    )
+                }
+            }
+        }
+
+        return bestCandidate
+    }
+
+    private static func bestMatchSet(
+        _ lhs: [Int: LineMatch],
+        _ rhs: [Int: LineMatch]
+    ) -> [Int: LineMatch] {
+        if rhs.count != lhs.count {
+            return rhs.count > lhs.count ? rhs : lhs
+        }
+        return averageScore(rhs) > averageScore(lhs) ? rhs : lhs
+    }
+
+    private static func averageScore(_ matches: [Int: LineMatch]) -> Double {
+        guard !matches.isEmpty else { return 0 }
+        return matches.values.map(\.score).reduce(0, +) / Double(matches.count)
     }
 
     private struct MatchQuality {
@@ -1722,7 +1911,7 @@ struct CodexCaptionService {
                         transcriptURL: jobURL.appendingPathComponent("speech-transcript.txt"),
                         alignment: alignment
                     )
-                ], lyrics: lyrics))
+                ]))
                 Job folder: \(jobURL.path)
                 """
                 try detail.write(
@@ -2158,7 +2347,7 @@ struct CodexCaptionService {
         let selectedOutcome = outcomes.max {
             $0.alignment.diagnostics.reliabilityScore < $1.alignment.diagnostics.reliabilityScore
         } ?? vocalsOutcome
-        let diagnosticsLog = alignmentDiagnosticsLog(outcomes: outcomes, lyrics: lyrics, fallbackError: fallbackError)
+        let diagnosticsLog = alignmentDiagnosticsLog(outcomes: outcomes, fallbackError: fallbackError)
         try diagnosticsLog.write(
             to: jobURL.appendingPathComponent("alignment-diagnostics.txt"),
             atomically: true,
@@ -2264,12 +2453,8 @@ struct CodexCaptionService {
 
     private func alignmentDiagnosticsLog(
         outcomes: [LyricTranscriptionOutcome],
-        lyrics: String,
         fallbackError: String? = nil
     ) -> String {
-        let lyricPreview = LyricTimingEstimator.lyricLines(from: lyrics)
-            .prefix(5)
-            .joined(separator: " / ")
         var sections = outcomes.map { outcome in
             let diagnostics = outcome.alignment.diagnostics
             let status = diagnostics.isReliable ? "accepted" : "rejected"
@@ -2284,8 +2469,6 @@ struct CodexCaptionService {
             return """
             \(outcome.sourceName): \(status)
             \(diagnostics.summary)
-            Lyrics preview: \(lyricPreview)
-            Transcript preview: \(transcriptPreview(from: outcome.transcriptURL))
             \(matchBlock)
             """
         }
@@ -2293,35 +2476,6 @@ struct CodexCaptionService {
             sections.append(fallbackError)
         }
         return sections.joined(separator: "\n\n")
-    }
-
-    private func transcriptPreview(from transcriptURL: URL) -> String {
-        guard let data = try? Data(contentsOf: transcriptURL) else {
-            return "Unavailable"
-        }
-        if let transcript = try? JSONDecoder().decode(WhisperTranscript.self, from: data),
-           let text = transcript.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !text.isEmpty {
-            return previewText(text)
-        }
-        guard let rawText = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawText.isEmpty else {
-            return "Unavailable"
-        }
-        return previewText(rawText)
-    }
-
-    private func previewText(_ text: String) -> String {
-        let singleLine = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-        let collapsed = singleLine
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-        let limit = 180
-        guard collapsed.count > limit else { return collapsed }
-        return String(collapsed.prefix(limit)) + "..."
     }
 
     private func codexFailureDetail(

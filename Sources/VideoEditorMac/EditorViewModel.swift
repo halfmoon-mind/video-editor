@@ -41,15 +41,35 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
-    var captionPreviewText: String {
+    var captionPreviewText: String? {
         let sortedCues = captions.sorted { $0.start < $1.start }
+        guard !sortedCues.isEmpty else {
+            return "Caption position"
+        }
+
         let cue = sortedCues.first { cue in
-            playbackTime >= cue.start && playbackTime <= cue.end
-        } ?? sortedCues.last { cue in
-            playbackTime >= cue.start
-        } ?? sortedCues.first
+            playbackTime >= cue.start && playbackTime < cue.end
+        }
         let trimmed = cue?.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed?.isEmpty == false ? trimmed! : "Caption position"
+        return trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    var lyricBlocks: [LyricBlock] {
+        LyricBlock.make(from: lyricsText)
+    }
+
+    var usedLyricBlockIDs: Set<LyricBlock.ID> {
+        var cueCounts = [String: Int]()
+        for cue in captions {
+            let normalizedText = LyricBlock.normalized(cue.text)
+            guard !normalizedText.isEmpty else { continue }
+            cueCounts[normalizedText, default: 0] += 1
+        }
+
+        return Set(lyricBlocks.compactMap { block in
+            let usedCount = cueCounts[block.normalizedText, default: 0]
+            return block.occurrence <= usedCount ? block.id : nil
+        })
     }
 
     func chooseVideo() {
@@ -128,6 +148,32 @@ final class EditorViewModel: ObservableObject {
     func addCue() {
         let lastEnd = captions.last?.end ?? 0
         captions.append(SubtitleCue(start: lastEnd, end: lastEnd + 2.5, text: "New caption"))
+    }
+
+    @discardableResult
+    func addLyricCue(_ text: String, at requestedStart: Double? = nil) -> SubtitleCue.ID? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            status = "Drop a lyric line first."
+            return nil
+        }
+
+        let duration = defaultLyricCueDuration(for: trimmed)
+        let fallbackStart = playbackTime > 0 ? playbackTime : (captions.map(\.end).max() ?? 0)
+        let rawStart = requestedStart ?? fallbackStart
+        let videoDuration = videoInfo?.duration
+        let maxStart = videoDuration.map { max(0, $0 - 0.35) }
+        let start = min(max(rawStart, 0), maxStart ?? max(rawStart, 0))
+        let rawEnd = start + duration
+        let end = videoDuration.map { min($0, rawEnd) } ?? rawEnd
+        let cue = SubtitleCue(start: start, end: max(start + 0.35, end), text: trimmed)
+
+        captions.append(cue)
+        captions.sort { $0.start < $1.start }
+        playbackTime = cue.start
+        status = "Added lyric cue."
+        appendLog("Added lyric cue: \(trimmed)")
+        return cue.id
     }
 
     func removeCue(id: SubtitleCue.ID) {
@@ -315,6 +361,11 @@ final class EditorViewModel: ObservableObject {
         return sourceURL
             .deletingLastPathComponent()
             .appendingPathComponent("\(baseName)-captioned.mp4")
+    }
+
+    private func defaultLyricCueDuration(for text: String) -> Double {
+        let characterCount = text.unicodeScalars.filter { !$0.properties.isWhitespace }.count
+        return min(5.5, max(1.4, Double(characterCount) * 0.09))
     }
 
     private func runBusy(_ label: String, operation: @escaping () async throws -> Void) async {

@@ -152,6 +152,45 @@ struct SubtitleCue: Identifiable, Equatable {
     var text: String
 }
 
+struct LyricBlock: Identifiable, Equatable {
+    let id: Int
+    let lineNumber: Int
+    let text: String
+    let normalizedText: String
+    let occurrence: Int
+
+    static func make(from lyrics: String) -> [LyricBlock] {
+        var occurrenceCounts = [String: Int]()
+
+        return lyrics
+            .components(separatedBy: .newlines)
+            .enumerated()
+            .compactMap { item -> LyricBlock? in
+                let text = item.element.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+
+                let normalizedText = normalized(text)
+                occurrenceCounts[normalizedText, default: 0] += 1
+
+                return LyricBlock(
+                    id: item.offset,
+                    lineNumber: item.offset + 1,
+                    text: text,
+                    normalizedText: normalizedText,
+                    occurrence: occurrenceCounts[normalizedText, default: 0]
+                )
+            }
+    }
+
+    static func normalized(_ text: String) -> String {
+        text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    }
+}
+
 struct OperationProgress: Equatable, Sendable {
     var title: String
     var detail: String

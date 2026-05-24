@@ -16,5 +16,14 @@ struct VideoEditorMacApp: App {
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Video") {
+                    viewModel.renderVideo()
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(viewModel.videoURL == nil || viewModel.isBusy)
+            }
+        }
     }
 }

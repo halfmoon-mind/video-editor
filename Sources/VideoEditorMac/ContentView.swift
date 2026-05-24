@@ -1,9 +1,16 @@
 import AVKit
 import SwiftUI
 
+private struct PlaybackSeekRequest: Equatable {
+    let id: Int
+    let time: Double
+}
+
 struct ContentView: View {
     @EnvironmentObject private var model: EditorViewModel
     @State private var selectedCaptionID: SubtitleCue.ID?
+    @State private var isCaptionListDropTargeted = false
+    @State private var playbackSeekRequest: PlaybackSeekRequest?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -30,12 +37,18 @@ struct ContentView: View {
             Group {
                 if let url = model.videoURL {
                     ZStack {
-                        VideoPlayerView(url: url, playbackTime: $model.playbackTime)
-                        CaptionPositionOverlay(
-                            style: $model.captionStyle,
-                            videoInfo: model.videoInfo,
-                            text: model.captionPreviewText
+                        VideoPlayerView(
+                            url: url,
+                            playbackTime: $model.playbackTime,
+                            seekRequest: playbackSeekRequest
                         )
+                        if let captionPreviewText = model.captionPreviewText {
+                            CaptionPositionOverlay(
+                                style: $model.captionStyle,
+                                videoInfo: model.videoInfo,
+                                text: captionPreviewText
+                            )
+                        }
                     }
                     .background(Color.black)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -61,7 +74,9 @@ struct ContentView: View {
                     captions: $model.captions,
                     duration: model.videoInfo?.duration,
                     playbackTime: $model.playbackTime,
-                    selectedCueID: $selectedCaptionID
+                    selectedCueID: $selectedCaptionID,
+                    onSeek: requestPlaybackSeek,
+                    onLyricDrop: insertLyricCue
                 )
             }
 
@@ -140,6 +155,8 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
+            lyricBlocksView
+
             HStack {
                 Button(action: model.syncLyrics) {
                     Label("Sync Lyrics", systemImage: "music.note.list")
@@ -157,6 +174,50 @@ struct ContentView: View {
                     model.songTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                     model.songArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
+            }
+        }
+    }
+
+    private var lyricBlocksView: some View {
+        let blocks = model.lyricBlocks
+        let usedIDs = model.usedLyricBlockIDs
+        let usedCount = blocks.filter { usedIDs.contains($0.id) }.count
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Lyric Blocks")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if !blocks.isEmpty {
+                    Text("\(usedCount)/\(blocks.count) Used")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if blocks.isEmpty {
+                Text("Paste lyrics to create blocks.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 6) {
+                        ForEach(blocks) { block in
+                            LyricBlockRow(block: block, isUsed: usedIDs.contains(block.id))
+                        }
+                    }
+                    .padding(2)
+                }
+                .frame(maxHeight: 170)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -186,13 +247,23 @@ struct ContentView: View {
             }
 
             VStack(spacing: 8) {
+                if model.captions.isEmpty {
+                    Text("No captions yet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
                 ForEach($model.captions) { $cue in
                     CaptionRow(
                         cue: $cue,
                         isSelected: selectedCaptionID == cue.id,
                         onSelect: {
                             selectedCaptionID = cue.id
-                            model.playbackTime = cue.start
+                            requestPlaybackSeek(to: cue.start)
                         }
                     ) {
                         if selectedCaptionID == cue.id {
@@ -201,6 +272,21 @@ struct ContentView: View {
                         model.removeCue(id: cue.id)
                     }
                 }
+            }
+            .padding(4)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(isCaptionListDropTargeted ? Color.accentColor.opacity(0.10) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isCaptionListDropTargeted ? Color.accentColor.opacity(0.75) : Color.clear, lineWidth: 1.5)
+            )
+            .dropDestination(for: String.self) { items, _ in
+                guard let text = droppedLyricText(from: items) else { return false }
+                return insertLyricCue(text, at: nil)
+            } isTargeted: { isTargeted in
+                isCaptionListDropTargeted = isTargeted
             }
         }
     }
@@ -316,6 +402,28 @@ struct ContentView: View {
                 .truncationMode(.middle)
         }
     }
+
+    private func insertLyricCue(_ text: String, at start: Double?) -> Bool {
+        guard let id = model.addLyricCue(text, at: start) else { return false }
+        selectedCaptionID = id
+        if let cue = model.captions.first(where: { $0.id == id }) {
+            requestPlaybackSeek(to: cue.start)
+        }
+        return true
+    }
+
+    private func requestPlaybackSeek(to seconds: Double) {
+        let time = max(0, seconds)
+        model.playbackTime = time
+        let nextID = (playbackSeekRequest?.id ?? 0) &+ 1
+        playbackSeekRequest = PlaybackSeekRequest(id: nextID, time: time)
+    }
+}
+
+private func droppedLyricText(from items: [String]) -> String? {
+    items
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty }
 }
 
 private struct CaptionTimingTimeline: View {
@@ -323,6 +431,8 @@ private struct CaptionTimingTimeline: View {
     let duration: Double?
     @Binding var playbackTime: Double
     @Binding var selectedCueID: SubtitleCue.ID?
+    let onSeek: (Double) -> Void
+    let onLyricDrop: (String, Double?) -> Bool
 
     private let minimumCueDuration = 0.15
     private let pixelsPerSecond: CGFloat = 12
@@ -372,7 +482,9 @@ private struct CaptionTimingTimeline: View {
                         duration: displayDuration,
                         width: width,
                         playbackTime: $playbackTime,
-                        selectedCueID: $selectedCueID
+                        selectedCueID: $selectedCueID,
+                        onSeek: onSeek,
+                        onLyricDrop: onLyricDrop
                     )
                     .frame(width: width, height: timelineHeight)
                 }
@@ -406,7 +518,7 @@ private struct CaptionTimingTimeline: View {
         let start = min(max(captions[index].start + offset, 0), maxStart)
         captions[index].start = start
         captions[index].end = start + length
-        playbackTime = start
+        onSeek(start)
     }
 }
 
@@ -416,8 +528,12 @@ private struct CaptionTimelineCanvas: View {
     let width: CGFloat
     @Binding var playbackTime: Double
     @Binding var selectedCueID: SubtitleCue.ID?
+    let onSeek: (Double) -> Void
+    let onLyricDrop: (String, Double?) -> Bool
 
     @State private var activeSnapGuide: Double?
+    @State private var activeScrubTime: Double?
+    @State private var isLyricDropTargeted = false
 
     private let height: CGFloat = 86
 
@@ -428,8 +544,15 @@ private struct CaptionTimelineCanvas: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let time = time(at: value.location.x)
+                            activeScrubTime = time
+                            onSeek(time)
+                        }
                         .onEnded { value in
-                            playbackTime = time(at: value.location.x)
+                            let time = time(at: value.location.x)
+                            onSeek(time)
+                            activeScrubTime = nil
                         }
                 )
 
@@ -444,13 +567,26 @@ private struct CaptionTimelineCanvas: View {
                     timelineWidth: width,
                     snapAnchors: snapAnchors(for: index),
                     isSelected: selectedCueID == captions[index].id,
-                    playbackTime: $playbackTime,
                     selectedCueID: $selectedCueID,
+                    onSeek: onSeek,
                     activeSnapGuide: $activeSnapGuide
                 )
             }
 
             playhead
+
+            if isLyricDropTargeted {
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.accentColor.opacity(0.85), lineWidth: 2)
+                    .frame(width: width, height: height)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: String.self) { items, location in
+            guard let text = droppedLyricText(from: items) else { return false }
+            return onLyricDrop(text, time(at: location.x))
+        } isTargeted: { isTargeted in
+            isLyricDropTargeted = isTargeted
         }
     }
 
@@ -494,7 +630,8 @@ private struct CaptionTimelineCanvas: View {
     }
 
     private var playhead: some View {
-        let x = xPosition(for: playbackTime)
+        let displayTime = activeScrubTime ?? playbackTime
+        let x = xPosition(for: displayTime)
 
         return ZStack {
             Rectangle()
@@ -506,6 +643,17 @@ private struct CaptionTimelineCanvas: View {
                 .fill(Color.red)
                 .frame(width: 8, height: 8)
                 .position(x: x, y: 7)
+
+            if activeScrubTime != nil {
+                Text(formatTimelineTime(displayTime))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.red.opacity(0.9))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .position(x: min(max(x, 35), max(width - 35, 35)), y: height - 12)
+            }
         }
         .allowsHitTesting(false)
     }
@@ -537,8 +685,7 @@ private struct CaptionTimelineCanvas: View {
         let currentCue = captions[index]
         var anchors = [0, duration]
 
-        if !isSameTimelineTime(playbackTime, currentCue.start),
-           !isSameTimelineTime(playbackTime, currentCue.end) {
+        if playbackTime.isFinite {
             anchors.append(playbackTime)
         }
 
@@ -559,8 +706,8 @@ private struct CaptionTimelineCueView: View {
     let timelineWidth: CGFloat
     let snapAnchors: [Double]
     let isSelected: Bool
-    @Binding var playbackTime: Double
     @Binding var selectedCueID: SubtitleCue.ID?
+    let onSeek: (Double) -> Void
     @Binding var activeSnapGuide: Double?
 
     @State private var moveSnapshot: CaptionDragSnapshot?
@@ -622,13 +769,13 @@ private struct CaptionTimelineCueView: View {
         .position(x: startX + (cueWidth / 2), y: top + (height / 2))
         .onTapGesture {
             selectedCueID = cue.id
-            playbackTime = cue.start
+            onSeek(cue.start)
         }
         .gesture(moveDrag)
     }
 
     private var moveDrag: some Gesture {
-        DragGesture(minimumDistance: 0)
+        DragGesture(minimumDistance: 2)
             .onChanged { value in
                 if moveSnapshot == nil {
                     moveSnapshot = CaptionDragSnapshot(start: cue.start, end: cue.end, snapAnchors: snapAnchors)
@@ -642,11 +789,13 @@ private struct CaptionTimelineCueView: View {
                 let snappedStart = snappedCueStart(rawStart, length: length, anchors: moveSnapshot.snapAnchors)
                 cue.start = snappedStart.time
                 cue.end = snappedStart.time + length
-                playbackTime = snappedStart.time
                 activeSnapGuide = snappedStart.guide
             }
-            .onEnded { _ in
+            .onEnded { value in
                 normalizeCue()
+                if abs(value.translation.width) < 2, abs(value.translation.height) < 2 {
+                    onSeek(cue.start)
+                }
                 activeSnapGuide = nil
                 moveSnapshot = nil
             }
@@ -665,7 +814,6 @@ private struct CaptionTimelineCueView: View {
                 let rawStart = min(max(startSnapshot.start + seconds(for: value.translation.width), 0), upperBound)
                 let snappedStart = snappedTime(rawStart, lowerBound: 0, upperBound: upperBound, anchors: startSnapshot.snapAnchors)
                 cue.start = snappedStart.time
-                playbackTime = snappedStart.time
                 activeSnapGuide = snappedStart.guide
             }
             .onEnded { _ in
@@ -688,7 +836,6 @@ private struct CaptionTimelineCueView: View {
                 let rawEnd = max(min(endSnapshot.end + seconds(for: value.translation.width), duration), lowerBound)
                 let snappedEnd = snappedTime(rawEnd, lowerBound: lowerBound, upperBound: duration, anchors: endSnapshot.snapAnchors)
                 cue.end = snappedEnd.time
-                playbackTime = cue.start
                 activeSnapGuide = snappedEnd.guide
             }
             .onEnded { _ in
@@ -713,9 +860,9 @@ private struct CaptionTimelineCueView: View {
     }
 
     private var snapTolerance: Double {
-        let snapWindowPixels: CGFloat = 10
+        let snapWindowPixels: CGFloat = 14
         let visibleTolerance = Double(snapWindowPixels / max(timelineWidth, 1)) * duration
-        return max(0.04, min(0.25, visibleTolerance))
+        return max(0.08, min(0.75, visibleTolerance))
     }
 
     private func snappedCueStart(_ rawStart: Double, length: Double, anchors: [Double]) -> CaptionSnapResult {
@@ -779,10 +926,6 @@ private struct CaptionSnapTarget {
 private struct CaptionSnapResult {
     let time: Double
     let guide: Double?
-}
-
-private func isSameTimelineTime(_ lhs: Double, _ rhs: Double) -> Bool {
-    abs(lhs - rhs) < 0.001
 }
 
 private func captionTimeRange(_ cue: SubtitleCue) -> String {
@@ -942,6 +1085,8 @@ private struct CaptionRow: View {
     let onSelect: () -> Void
     let onDelete: () -> Void
 
+    @State private var isLyricDropTargeted = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -964,10 +1109,71 @@ private struct CaptionRow: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(isSelected ? Color.accentColor.opacity(0.8) : Color.clear, lineWidth: 1)
+                .stroke(rowStrokeColor, lineWidth: isLyricDropTargeted ? 1.5 : 1)
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        .dropDestination(for: String.self) { items, _ in
+            guard let text = droppedLyricText(from: items) else { return false }
+            cue.text = text
+            onSelect()
+            return true
+        } isTargeted: { isTargeted in
+            isLyricDropTargeted = isTargeted
+        }
+    }
+
+    private var rowStrokeColor: Color {
+        if isLyricDropTargeted {
+            return Color.accentColor.opacity(0.9)
+        }
+        return isSelected ? Color.accentColor.opacity(0.8) : Color.clear
+    }
+}
+
+private struct LyricBlockRow: View {
+    let block: LyricBlock
+    let isUsed: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(block.lineNumber)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 24, alignment: .trailing)
+
+            Image(systemName: isUsed ? "checkmark.circle.fill" : "line.3.horizontal")
+                .font(.caption)
+                .foregroundStyle(isUsed ? Color.green : Color.secondary)
+
+            Text(block.text)
+                .font(.caption)
+                .foregroundStyle(isUsed ? .secondary : .primary)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isUsed {
+                Text("Used")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(isUsed ? Color(nsColor: .controlBackgroundColor).opacity(0.55) : Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isUsed ? Color.secondary.opacity(0.12) : Color.secondary.opacity(0.18), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .opacity(isUsed ? 0.72 : 1)
+        .draggable(block.text)
+        .help(isUsed ? "Already present in captions" : "Add this lyric as a caption")
     }
 }
 
@@ -987,6 +1193,7 @@ private struct InspectorSection<Content: View>: View {
 private struct VideoPlayerView: NSViewRepresentable {
     let url: URL
     @Binding var playbackTime: Double
+    let seekRequest: PlaybackSeekRequest?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(playbackTime: $playbackTime)
@@ -997,7 +1204,7 @@ private struct VideoPlayerView: NSViewRepresentable {
         view.controlsStyle = .floating
         let player = AVPlayer(url: url)
         view.player = player
-        context.coordinator.attach(to: player)
+        context.coordinator.attach(to: player, ignoring: seekRequest)
         return view
     }
 
@@ -1008,10 +1215,10 @@ private struct VideoPlayerView: NSViewRepresentable {
             let player = AVPlayer(url: url)
             view.player = player
             playbackTime = 0
-            context.coordinator.attach(to: player)
+            context.coordinator.attach(to: player, ignoring: seekRequest)
         } else if let player = view.player {
             context.coordinator.attach(to: player)
-            context.coordinator.seekIfNeeded(on: player, to: playbackTime)
+            context.coordinator.seekIfNeeded(on: player, request: seekRequest)
         }
     }
 
@@ -1019,33 +1226,57 @@ private struct VideoPlayerView: NSViewRepresentable {
         var playbackTime: Binding<Double>
         private weak var player: AVPlayer?
         private var timeObserver: Any?
+        private var handledSeekRequestID: Int?
+        private var isPerformingSeek = false
 
         init(playbackTime: Binding<Double>) {
             self.playbackTime = playbackTime
         }
 
-        func attach(to player: AVPlayer) {
+        func attach(to player: AVPlayer, ignoring request: PlaybackSeekRequest? = nil) {
             guard self.player !== player else { return }
             detach()
             self.player = player
+            handledSeekRequestID = request?.id
+            isPerformingSeek = false
             timeObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
                 queue: .main
             ) { [weak self] time in
+                guard self?.isPerformingSeek == false else { return }
                 let seconds = time.seconds
                 self?.playbackTime.wrappedValue = seconds.isFinite ? seconds : 0
             }
         }
 
-        func seekIfNeeded(on player: AVPlayer, to seconds: Double) {
-            guard seconds.isFinite else { return }
+        func seekIfNeeded(on player: AVPlayer, request: PlaybackSeekRequest?) {
+            guard let request,
+                  request.id != handledSeekRequestID,
+                  request.time.isFinite else {
+                return
+            }
+
+            handledSeekRequestID = request.id
+            let seconds = max(0, request.time)
             let current = player.currentTime().seconds
-            guard current.isFinite, abs(current - seconds) > 0.25 else { return }
+            if current.isFinite, abs(current - seconds) <= 0.03 {
+                playbackTime.wrappedValue = seconds
+                return
+            }
+
+            isPerformingSeek = true
+            let requestID = request.id
             player.seek(
-                to: CMTime(seconds: max(0, seconds), preferredTimescale: 600),
+                to: CMTime(seconds: seconds, preferredTimescale: 600),
                 toleranceBefore: .zero,
                 toleranceAfter: .zero
-            )
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.handledSeekRequestID == requestID else { return }
+                    self.playbackTime.wrappedValue = seconds
+                    self.isPerformingSeek = false
+                }
+            }
         }
 
         private func detach() {
@@ -1054,6 +1285,7 @@ private struct VideoPlayerView: NSViewRepresentable {
             }
             timeObserver = nil
             player = nil
+            isPerformingSeek = false
         }
 
         deinit {
