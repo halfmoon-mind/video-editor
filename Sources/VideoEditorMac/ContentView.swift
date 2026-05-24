@@ -46,6 +46,7 @@ struct ContentView: View {
                             CaptionPositionOverlay(
                                 style: $model.captionStyle,
                                 videoInfo: model.videoInfo,
+                                renderSettings: model.renderSettings,
                                 text: captionPreviewText
                             )
                         }
@@ -950,6 +951,7 @@ private func formatTimelineTime(_ seconds: Double) -> String {
 private struct CaptionPositionOverlay: View {
     @Binding var style: CaptionStyle
     let videoInfo: VideoInfo?
+    let renderSettings: RenderSettings
     let text: String
 
     var body: some View {
@@ -1022,10 +1024,11 @@ private struct CaptionPositionOverlay: View {
     }
 
     private func previewFontSize(in rect: CGRect) -> CGFloat {
-        let sourceWidth = CGFloat(videoInfo?.width ?? 1920)
-        let sourceHeight = CGFloat(videoInfo?.height ?? 1080)
-        let scale = min(rect.width / max(sourceWidth, 1), rect.height / max(sourceHeight, 1))
-        return min(72, max(18, CGFloat(style.fontSize) * scale))
+        let outputSize = renderSettings.outputSize(for: videoInfo)
+        let renderWidth = CGFloat(outputSize?.width ?? videoInfo?.width ?? 1920)
+        let renderHeight = CGFloat(outputSize?.height ?? videoInfo?.height ?? 1080)
+        let scale = min(rect.width / max(renderWidth, 1), rect.height / max(renderHeight, 1))
+        return max(1, CGFloat(style.fontSize) * scale)
     }
 }
 
